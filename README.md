@@ -5,6 +5,8 @@ against a package generated from the Yamcs MDB. Each execution runs in its own
 worker process, `fops run` (Rust, embedding CPython), one traced line at a time,
 and is monitored and controlled from a web browser.
 
+![A procedure execution in Yamcs-web: battery_test.py paused at a prompt, its code traced line by line with each command's result, and the outline of its steps](docs/images/execution.png)
+
 The web UI and the API are a Yamcs plugin: the fops pages are part of
 Yamcs-web, on the Yamcs server's own port, with Yamcs users and privileges.
 There is no separate fops server. The plugin starts the workers; each worker
