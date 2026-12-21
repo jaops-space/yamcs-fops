@@ -25,8 +25,8 @@ import io.netty.handler.timeout.IdleStateHandler;
 
 /**
  * The runners' side of the plugin, at {@code <contextPath>/fops-runner/}: {@code connect}, the WebSocket of a runner;
- * {@code blobs/{instance}/{sha256}}, a file of an instance's procedures by content. Both need the privilege
- * {@code fops.Runner}.
+ * {@code blobs/{instance}/{sha256}}, a file of an instance's procedures by content; {@code mdb/{instance}}, the
+ * MDB listings {@code fops mdb-gen --mdb} reads. All need the privilege {@code fops.Runner}.
  */
 public class RunnerHandler extends HttpHandler {
     static final int MAX_FRAME = 16 << 20;
@@ -86,15 +86,21 @@ public class RunnerHandler extends HttpHandler {
 
     @Override
     public void handle(HandlerContext ctx) {
-        // "", "fops-runner", "blobs", instance, sha
+        // "", "fops-runner", "blobs", instance, sha | "", "fops-runner", "mdb", instance
         var path = ctx.getPathWithoutContext().split("/", -1);
-        if (path.length != 5 || !path[2].equals("blobs")) {
+        var blobs = path.length == 5 && path[2].equals("blobs");
+        var mdb = path.length == 4 && path[2].equals("mdb");
+        if (!blobs && !mdb) {
             throw FopsException.notFound("no such fops-runner resource");
         }
         if (!ctx.getUser().hasSystemPrivilege(FopsPlugin.RUNNER)) {
             throw FopsException.forbidden("lacks privilege fops.Runner");
         }
         ctx.requireGET();
+        if (mdb) {
+            mdb(ctx, path[3]);
+            return;
+        }
         var procedures = executions.procedures.get(path[3]);
         if (procedures == null) {
             throw FopsException.notFound("no fops for instance " + path[3]);
@@ -116,6 +122,28 @@ public class RunnerHandler extends HttpHandler {
             var resp = new DefaultFullHttpResponse(req.protocolVersion(), HttpResponseStatus.OK,
                     Unpooled.wrappedBuffer(data));
             resp.headers().set(HttpHeaderNames.CONTENT_TYPE, "application/octet-stream");
+            HttpUtil.setContentLength(resp, data.length);
+            ctx.sendResponse(resp);
+        });
+    }
+
+    private void mdb(HandlerContext ctx, String instance) {
+        if (!executions.procedures.containsKey(instance)) {
+            throw FopsException.notFound("no fops for instance " + instance);
+        }
+        pool.execute(() -> {
+            var netty = ctx.getNettyChannelHandlerContext();
+            var req = ctx.getNettyHttpRequest();
+            byte[] data;
+            try {
+                data = MdbPackage.listings(instance).getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            } catch (Exception e) {
+                respond(netty, req, HttpResponseStatus.NOT_FOUND, "no MDB for " + instance + ": " + e);
+                return;
+            }
+            var resp = new DefaultFullHttpResponse(req.protocolVersion(), HttpResponseStatus.OK,
+                    Unpooled.wrappedBuffer(data));
+            resp.headers().set(HttpHeaderNames.CONTENT_TYPE, "application/json");
             HttpUtil.setContentLength(resp, data.length);
             ctx.sendResponse(resp);
         });

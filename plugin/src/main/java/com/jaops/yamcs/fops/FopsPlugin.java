@@ -94,21 +94,32 @@ public class FopsPlugin implements Plugin {
         }
         config.instances.values().stream().filter(ic -> ic.serviceUser != null).forEach(ic -> log.info(
                 "fops: the timeline's procedures of {} run as {}", ic.name, ic.serviceUser));
-        keepMdbPackages(new MdbPackage(executions), pool);
+        keepMdbPackages(new MdbPackage(executions), executions.runners, pool);
 
         deployWebExtension(config.dataDir.resolve("web"));
     }
 
     /**
      * Regenerates the MDB packages once Yamcs is ready (its HTTP server answers), and that of an instance restarted
-     * afterwards, which reloads its MDB.
+     * afterwards, which reloads its MDB. With remote workers, also when a runner connects: the packages that waited
+     * for one, or whose MDB changed meanwhile.
      */
-    private static void keepMdbPackages(MdbPackage mdb, java.util.concurrent.ExecutorService pool) {
+    private static void keepMdbPackages(MdbPackage mdb, Runners runners, java.util.concurrent.ExecutorService pool) {
         var ready = new java.util.concurrent.atomic.AtomicBoolean();
+        Runnable all = () -> YamcsServer.getInstances().stream().filter(i -> i.state() == InstanceState.RUNNING)
+                .forEach(i -> mdb.update(i.getName()));
         YamcsServer.getServer().addReadyListener(() -> pool.execute(() -> {
             ready.set(true);
-            YamcsServer.getInstances().forEach(i -> mdb.update(i.getName()));
+            all.run();
         }));
+        if (runners != null) {
+            // off the connection's thread, which brings the runner's answers
+            runners.onConnect = c -> {
+                if (ready.get()) {
+                    pool.execute(all);
+                }
+            };
+        }
         ManagementService.getInstance().addManagementListener(new ManagementListener() {
             @Override
             public void instanceStateChanged(YamcsServerInstance i) {

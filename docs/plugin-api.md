@@ -63,8 +63,10 @@ Instances without an entry have no fops.
   `/api/mdb` listings give it to a user who may see everything), has
   `fops mdb-gen --mdb` generate the package from it, and replaces the
   bucket's package if the MDB fingerprint in its `__init__.py` differs. Then
-  all procedures are inspected again. Not done with remote workers (`fops`
-  is not on the Yamcs host): run `fops mdb-gen` and upload the package.
+  all procedures are inspected again. With remote workers (`fops` is not on
+  the Yamcs host) a connected runner generates it instead; without one, the
+  package waits for the first runner to connect (docs/remote-workers.md,
+  "MDB package").
 - **Executions** are rows of the table `fops_executions` in the instance's
   Yamcs database (written through the stream `fops_executions_in`): id,
   procedure, status, started, ended, startedBy, origin, asrun, and as JSON the

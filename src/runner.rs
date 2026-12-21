@@ -12,7 +12,8 @@
 //!
 //! Threads: main (the connection), one tailer for the files, a janitor
 //! (supervision loss, cleanup), and per worker one stdout reader that also
-//! waits for its end. Starts and inspections get a thread each.
+//! waits for its end. Starts, inspections and MDB package generations get a
+//! thread each.
 
 use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
@@ -46,6 +47,8 @@ const MAX_LINE: usize = 1 << 20;
 /// Bytes of a file per message.
 const CHUNK: u64 = 256 << 10;
 const INSPECT_TIMEOUT: Duration = Duration::from_secs(20);
+/// As the plugin's own `fops mdb-gen` in local mode.
+const MDB_GEN_TIMEOUT: Duration = Duration::from_secs(120);
 
 #[derive(Debug, clap::Args)]
 pub struct RunnerArgs {
@@ -173,11 +176,11 @@ pub fn run(args: RunnerArgs) -> Result<()> {
         Some(e) => e.clone(),
         None => crate::self_exe()?,
     };
-    for d in ["blobs", "snapshots", "execs"] {
+    for d in ["blobs", "snapshots", "execs", "mdb-gen"] {
         std::fs::create_dir_all(args.data.join(d))?;
     }
     // A runner starting again has no workers: what is left is stale.
-    for d in ["snapshots", "execs"] {
+    for d in ["snapshots", "execs", "mdb-gen"] {
         let _ = std::fs::remove_dir_all(args.data.join(d));
         std::fs::create_dir_all(args.data.join(d))?;
     }
@@ -363,6 +366,18 @@ fn handle(m: Value) {
                 match inspect(&m) {
                     Ok(result) => send(json!({"type": "inspected", "req": req, "result": result})),
                     Err(e) => send(json!({"type": "inspected", "req": req, "error": format!("{e:#}")})),
+                }
+            });
+        }
+        "mdb-gen" => {
+            let _ = std::thread::Builder::new().name("mdb-gen".into()).spawn(move || {
+                let req = m["req"].clone();
+                match mdb_gen(&m) {
+                    Ok(files) => mdb_messages(&req, &files).into_iter().for_each(send),
+                    Err(e) => {
+                        eprintln!("[runner] mdb-gen {}: {e:#}", m["instance"].as_str().unwrap_or("?"));
+                        send(json!({"type": "mdb-generated", "req": req, "error": format!("{e:#}")}))
+                    }
                 }
             });
         }
@@ -777,22 +792,7 @@ fn blob(instance: &str, sha: &str) -> Result<PathBuf> {
         return Ok(path);
     }
     let url = format!("{}/fops-runner/blobs/{instance}/{sha}", r().base);
-    let get = || {
-        let mut req = r().http.get(&url);
-        if let Some(t) = r().token.lock().as_deref() {
-            req = req.bearer_auth(t);
-        }
-        req.send()
-    };
-    let mut resp = get()?;
-    if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
-        login()?;
-        resp = get()?;
-    }
-    if !resp.status().is_success() {
-        bail!("{url}: {}", resp.status());
-    }
-    let data = resp.bytes()?;
+    let data = get(&url)?;
     if sha256(&data) != sha {
         bail!("{url}: content does not match (the procedure changed meanwhile?)");
     }
@@ -801,6 +801,26 @@ fn blob(instance: &str, sha: &str) -> Result<PathBuf> {
     std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o444))?;
     std::fs::rename(&tmp, &path)?;
     Ok(path)
+}
+
+/// A GET of the plugin's, logging in again once if the token has expired.
+fn get(url: &str) -> Result<Vec<u8>> {
+    let send = || {
+        let mut req = r().http.get(url);
+        if let Some(t) = r().token.lock().as_deref() {
+            req = req.bearer_auth(t);
+        }
+        req.send()
+    };
+    let mut resp = send()?;
+    if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
+        login()?;
+        resp = send()?;
+    }
+    if !resp.status().is_success() {
+        bail!("{url}: {}", resp.status());
+    }
+    Ok(resp.bytes()?.to_vec())
 }
 
 /// Snapshots unused for 10 minutes, and blobs in no snapshot.
@@ -875,6 +895,127 @@ fn inspect(m: &Value) -> Result<String> {
     result
 }
 
+// --- the MDB package --------------------------------------------------------------------------------------------
+
+/// `fops mdb-gen` for the plugin (remote workers: `fops` is not on the Yamcs
+/// host): the instance's MDB listings from `<yamcs>/fops-runner/mdb/<instance>`,
+/// the generated package's files back.
+fn mdb_gen(m: &Value) -> Result<Vec<(String, String)>> {
+    let instance = m["instance"].as_str().context("no instance")?;
+    let package = m["package"].as_str().context("no package")?;
+    if !valid(instance) || instance.contains('/') {
+        bail!("bad instance {instance:?}");
+    }
+    let listings = get(&format!("{}/fops-runner/mdb/{instance}", r().base))?;
+    let dir = r().args.data.join("mdb-gen").join(format!("{instance}-{}", m["req"]));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir)?;
+    let result = generate(&r().exe, &dir, &listings, instance, package, MDB_GEN_TIMEOUT);
+    let _ = std::fs::remove_dir_all(&dir);
+    result
+}
+
+/// Runs `<exe> mdb-gen --mdb` in `dir` on these listings: the package's files,
+/// by path in the package ("SIMULATOR/tm.py").
+fn generate(
+    exe: &Path,
+    dir: &Path,
+    listings: &[u8],
+    instance: &str,
+    package: &str,
+    timeout: Duration,
+) -> Result<Vec<(String, String)>> {
+    if !valid(package) || package.contains('/') {
+        bail!("bad package {package:?}");
+    }
+    let mdb = dir.join("mdb.json");
+    std::fs::write(&mdb, listings)?;
+    let out = dir.join("out");
+    let output = dir.join("output.txt");
+    let log = std::fs::File::create(&output)?;
+    let mut child = Command::new(exe)
+        .env_remove(SECRET_VARS[0])
+        .env_remove(SECRET_VARS[1])
+        .arg("mdb-gen")
+        .arg("--mdb")
+        .arg(&mdb)
+        .arg("--instance")
+        .arg(instance)
+        .arg("--out")
+        .arg(&out)
+        .arg("--package")
+        .arg(package)
+        .current_dir(dir)
+        .stdin(Stdio::null())
+        .stdout(log.try_clone()?)
+        .stderr(log)
+        .process_group(0)
+        .spawn()
+        .context("spawning fops mdb-gen")?;
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        if let Some(s) = child.try_wait()? {
+            break s;
+        }
+        if Instant::now() > deadline {
+            // SAFETY: a signal to the generation's process group.
+            unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
+            let _ = child.wait();
+            bail!("fops mdb-gen timed out");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    if !status.success() {
+        let text = std::fs::read_to_string(&output).unwrap_or_default();
+        bail!("fops mdb-gen failed ({status}): {}", text.trim());
+    }
+    let root = out.join(package);
+    let mut files = Vec::new();
+    let mut stack = vec![root.clone()];
+    while let Some(d) = stack.pop() {
+        for e in std::fs::read_dir(&d).with_context(|| format!("{}", d.display()))? {
+            let p = e?.path();
+            if p.is_dir() {
+                if p.file_name().is_some_and(|n| n != "__pycache__") {
+                    stack.push(p);
+                }
+            } else if p.is_file() {
+                let name = p.strip_prefix(&root)?.to_string_lossy().replace('\\', "/");
+                let text = std::fs::read_to_string(&p).with_context(|| format!("{}", p.display()))?;
+                files.push((name, text));
+            }
+        }
+    }
+    if !files.iter().any(|(n, _)| n == "__init__.py") {
+        bail!("fops mdb-gen wrote no {package}/__init__.py");
+    }
+    files.sort();
+    Ok(files)
+}
+
+/// The answer to `mdb-gen` `req`: each file in `mdb-file` messages of at most
+/// CHUNK bytes of data (the plugin appends them), then `mdb-generated`.
+fn mdb_messages(req: &Value, files: &[(String, String)]) -> Vec<Value> {
+    let mut msgs = Vec::new();
+    for (name, text) in files {
+        let mut rest = text.as_str();
+        loop {
+            let mut cut = rest.len().min(CHUNK as usize);
+            while !rest.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            let (chunk, tail) = rest.split_at(cut);
+            msgs.push(json!({"type": "mdb-file", "req": req, "name": name, "data": chunk}));
+            rest = tail;
+            if rest.is_empty() {
+                break;
+            }
+        }
+    }
+    msgs.push(json!({"type": "mdb-generated", "req": req, "files": files.len()}));
+    msgs
+}
+
 // --- the host ---------------------------------------------------------------------------------------------------
 
 /// The cgroup v2 `oom_kill` count of this container (0 if unknown).
@@ -923,4 +1064,83 @@ fn on_sigterm() {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmp(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("fops-runner-test-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    /// A stand-in for `fops`: runs this shell script with the arguments.
+    fn fake_fops(dir: &Path, script: &str) -> PathBuf {
+        let exe = dir.join("fops");
+        std::fs::write(&exe, format!("#!/bin/sh\n{script}\n")).unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        exe
+    }
+
+    #[test]
+    fn generate_returns_the_package_files() {
+        let d = tmp("gen");
+        // mdb-gen --mdb F --instance I --out O --package P
+        let exe = fake_fops(
+            &d,
+            r#"[ "$1" = mdb-gen ] || exit 9
+cp "$3" /dev/null || exit 8
+[ "$5" = simulator ] || exit 7
+mkdir -p "$7/$9/SIMULATOR/__pycache__"
+echo "FINGERPRINT = 'abc'" > "$7/$9/__init__.py"
+echo "x = 1" > "$7/$9/SIMULATOR/tm.py"
+echo junk > "$7/$9/SIMULATOR/__pycache__/tm.pyc""#,
+        );
+        let work = d.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let files = generate(&exe, &work, b"{}", "simulator", "mdb", Duration::from_secs(10)).unwrap();
+        assert_eq!(
+            files,
+            vec![
+                ("SIMULATOR/tm.py".to_string(), "x = 1\n".to_string()),
+                ("__init__.py".to_string(), "FINGERPRINT = 'abc'\n".to_string()),
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn generate_reports_a_failure_with_its_output() {
+        let d = tmp("fail");
+        let exe = fake_fops(&d, "echo 'no parameters' >&2; exit 3");
+        let e = generate(&exe, &d, b"{}", "simulator", "mdb", Duration::from_secs(10)).unwrap_err();
+        assert!(format!("{e:#}").contains("no parameters"), "{e:#}");
+        let e = generate(&exe, &d, b"{}", "simulator", "../x", Duration::from_secs(10)).unwrap_err();
+        assert!(format!("{e:#}").contains("bad package"), "{e:#}");
+        let exe = fake_fops(&d, "sleep 5");
+        let e = generate(&exe, &d, b"{}", "simulator", "mdb", Duration::from_millis(200)).unwrap_err();
+        assert!(format!("{e:#}").contains("timed out"), "{e:#}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn mdb_messages_chunk_files_on_character_boundaries() {
+        let big = "é".repeat(CHUNK as usize); // 2 bytes each
+        let files = vec![("__init__.py".to_string(), "x".to_string()), ("A/tm.py".to_string(), big.clone())];
+        let msgs = mdb_messages(&json!(7), &files);
+        assert_eq!(msgs.len(), 1 + 2 + 1);
+        let mut joined = String::new();
+        for m in &msgs[1..3] {
+            assert_eq!(m["type"], "mdb-file");
+            assert_eq!(m["name"], "A/tm.py");
+            let data = m["data"].as_str().unwrap();
+            assert!(data.len() <= CHUNK as usize);
+            joined.push_str(data);
+        }
+        assert_eq!(joined, big);
+        assert_eq!(msgs[3], json!({"type": "mdb-generated", "req": 7, "files": 2}));
+    }
 }

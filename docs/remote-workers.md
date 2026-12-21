@@ -125,6 +125,8 @@ event     {x, n, line}                a stdout line; n counts from 1 per executi
 file      {x, name, offset, end, data}   name "asrun" or "log": bytes offset..end of that file
 exited    {x, code, reason?}          after the last event and file data
 inspected {req, result} | {req, error}
+mdb-file  {req, name, data}           part of a file of the generated MDB package (appended in order)
+mdb-generated {req, files} | {req, error}   after the package's files: how many
 load      {capacity}                  capacity changed (0: draining)
 ```
 
@@ -139,6 +141,7 @@ token    {x, token, user}        a renewed access token, or another user's
 resume   {x, n, files: {asrun, log}}   after hello: the plugin has events up to n and the files up to these offsets
 forget   {x}                     ended and stored: the runner may delete its files
 inspect  {req, instance, manifest, path}
+mdb-gen  {req, instance, package}   generate the MDB package of the instance
 ```
 
 `flags` are the plugin's command line minus what the runner owns (the
@@ -169,6 +172,23 @@ packages are fetched once per change, not per run.
 runs a sub-procedure. With snapshots it cannot; a sub-procedure is its own
 execution and gets the current tree, as today.)
 
+### MDB package
+
+The plugin generates an instance's MDB package (`mdbPackage`) with
+`fops mdb-gen`, which is not on the Yamcs host in remote mode; a runner does
+it instead. The plugin asks one (`mdb-gen`) when Yamcs has started, when an
+instance is restarted, and when a runner connects (a package that waited
+for a runner, or whose MDB changed meanwhile). The runner fetches the MDB
+listings with `GET <contextPath>/fops-runner/mdb/{instance}` (same
+authentication; HTTP, so a large MDB stays off the WebSocket), runs
+`fops mdb-gen --mdb` on them (2 min at most), and sends the package's files
+back in `mdb-file` messages of at most 256 KiB, then `mdb-generated`. The
+plugin then replaces the bucket's package as in local mode: only if the
+fingerprint differs, the root `__init__.py` last. It remembers the listings
+each package was made from, so a runner reconnecting does not make it
+again; after a Yamcs restart the first generation finds the fingerprint
+unchanged and leaves the bucket alone.
+
 ### As-run journal and log
 
 The worker writes and fsyncs its journal on the runner's disk, as today;
@@ -189,8 +209,8 @@ it a persistent volume; otherwise an `emptyDir` is enough.
   (`--client-id`, `--client-secret-file`: client credentials) or a user
   (`--user`, `--password-file`), and connects with its bearer token;
   without either, it connects as Yamcs's guest (security off). The plugin
-  requires the system privilege `fops.Runner`, for the connection and the
-  blobs.
+  requires the system privilege `fops.Runner`, for the connection, the
+  blobs and the MDB listings.
   The runner receives operators' tokens, so this account is as sensitive as
   the Yamcs host: give it no other privilege, and keep the traffic inside the
   cluster or on TLS. The runner reads its secret once, at start (from a file,

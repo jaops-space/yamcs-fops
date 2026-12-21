@@ -5,12 +5,18 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Comparator;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.util.HashMap;
+import java.util.HexFormat;
 import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.regex.Pattern;
 
 import org.yamcs.YamcsServer;
+import org.yamcs.buckets.Bucket;
 import org.yamcs.http.HttpServer;
 import org.yamcs.http.api.XtceToGpbAssembler;
 import org.yamcs.http.api.XtceToGpbAssembler.DetailLevel;
@@ -25,6 +31,10 @@ import com.google.protobuf.MessageOrBuilder;
  * bucket, regenerated when its instance starts if the MDB changed: the MDB's parameters and commands, as the
  * {@code /api/mdb} listings give them to a user who may see all, go to {@code fops mdb-gen --mdb}, which writes the
  * package in a temporary directory, and the package replaces the bucket's if their fingerprints differ.
+ * <p>
+ * With remote workers {@code fops} is not on this host: a runner generates the package (it reads the listings from
+ * {@code fops-runner/mdb/<instance>} and sends the files back). Without a runner, the package waits for the first one
+ * to connect; a runner connecting again does not regenerate a package made from the same listings.
  */
 final class MdbPackage {
     private static final Log log = new Log(MdbPackage.class);
@@ -33,6 +43,8 @@ final class MdbPackage {
     private static final Pattern FINGERPRINT = Pattern.compile("(?m)^FINGERPRINT = '([^']*)'");
 
     private final Executions executions;
+    /** Remote workers: the SHA-256 of the listings the bucket's package was last made from, by instance. */
+    private final Map<String, String> made = new ConcurrentHashMap<>();
 
     MdbPackage(Executions executions) {
         this.executions = executions;
@@ -46,8 +58,7 @@ final class MdbPackage {
             return;
         }
         if (executions.runners != null) {
-            // fops is not on this host
-            log.info("fops: the {} package of {} is not regenerated with remote workers", ic.mdbPackage, instance);
+            updateRemote(instance, ic);
             return;
         }
         Path tmp = null;
@@ -75,7 +86,9 @@ final class MdbPackage {
                         Files.readString(output, StandardCharsets.UTF_8).strip());
                 return;
             }
-            replace(instance, ic.procedureBucket, ic.mdbPackage, out.resolve(ic.mdbPackage));
+            if (replace(instance, Buckets.get(ic.procedureBucket), ic.mdbPackage, read(out.resolve(ic.mdbPackage)))) {
+                executions.procedures.get(instance).invalidate();
+            }
         } catch (IOException | RuntimeException e) {
             log.warn("fops: cannot regenerate the {} package of {}: {}", ic.mdbPackage, instance, e.toString());
         } catch (InterruptedException e) {
@@ -84,6 +97,39 @@ final class MdbPackage {
             if (tmp != null) {
                 delete(tmp);
             }
+        }
+    }
+
+    /** fops is not on this host: a runner generates the package. */
+    private void updateRemote(String instance, FopsConfig.InstanceConfig ic) {
+        var runners = executions.runners;
+        if (!runners.connected()) {
+            log.info("fops: the {} package of {} waits for a runner", ic.mdbPackage, instance);
+            return;
+        }
+        try {
+            var hash = sha256(listings(instance));
+            var b = Buckets.get(ic.procedureBucket);
+            if (hash.equals(made.get(instance)) && Buckets.read(b, ic.mdbPackage + "/__init__.py") != null) {
+                return; // made from these listings already
+            }
+            var files = runners.mdbGen(instance, ic.mdbPackage, (TIMEOUT_S + 30) * 1000);
+            if (replace(instance, b, ic.mdbPackage, files)) {
+                executions.procedures.get(instance).invalidate();
+            }
+            made.put(instance, hash);
+        } catch (IOException | RuntimeException e) {
+            log.warn("fops: cannot regenerate the {} package of {} on a runner: {}", ic.mdbPackage, instance,
+                    e.getMessage() != null ? e.getMessage() : e.toString());
+        }
+    }
+
+    private static String sha256(String s) {
+        try {
+            return HexFormat.of().formatHex(
+                    MessageDigest.getInstance("SHA-256").digest(s.getBytes(StandardCharsets.UTF_8)));
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException(e);
         }
     }
 
@@ -110,26 +156,39 @@ final class MdbPackage {
         return sb.append("]").toString();
     }
 
-    /** Puts the generated package in the bucket unless the bucket has it with the same fingerprint. */
-    private void replace(String instance, String bucket, String pkg, Path generated) throws IOException {
-        var init = pkg + "/__init__.py";
-        var fingerprint = fingerprint(Files.readAllBytes(generated.resolve("__init__.py")));
-        var b = Buckets.get(bucket);
-        var old = Buckets.read(b, init);
-        var oldFingerprint = old == null ? null : fingerprint(old);
-        if (fingerprint != null && fingerprint.equals(oldFingerprint)) {
-            log.info("fops: the {} package of {} is up to date (MDB fingerprint {})", pkg, instance, fingerprint);
-            return;
-        }
+    /** The files of a generated package directory, by path in the package. */
+    private static Map<String, byte[]> read(Path generated) throws IOException {
         var files = new HashMap<String, byte[]>();
         try (var walk = Files.walk(generated)) {
             for (var f : (Iterable<Path>) walk::iterator) {
-                if (Files.isRegularFile(f)) {
-                    files.put(pkg + "/" + generated.relativize(f).toString().replace(java.io.File.separatorChar, '/'),
+                if (Files.isRegularFile(f) && !f.toString().contains("__pycache__")) {
+                    files.put(generated.relativize(f).toString().replace(java.io.File.separatorChar, '/'),
                             Files.readAllBytes(f));
                 }
             }
         }
+        return files;
+    }
+
+    /**
+     * Puts the generated package (its files by path in the package) in the bucket unless the bucket has it with the
+     * same fingerprint, removing the package's other files; whether it did.
+     */
+    static boolean replace(String instance, Bucket b, String pkg, Map<String, byte[]> generated) throws IOException {
+        var init = pkg + "/__init__.py";
+        var rootInit = generated.get("__init__.py");
+        if (rootInit == null) {
+            throw new IOException("the generated package has no __init__.py");
+        }
+        var fingerprint = fingerprint(rootInit);
+        var old = Buckets.read(b, init);
+        var oldFingerprint = old == null ? null : fingerprint(old);
+        if (fingerprint != null && fingerprint.equals(oldFingerprint)) {
+            log.info("fops: the {} package of {} is up to date (MDB fingerprint {})", pkg, instance, fingerprint);
+            return false;
+        }
+        var files = new HashMap<String, byte[]>();
+        generated.forEach((k, v) -> files.put(pkg + "/" + k, v));
         // the root __init__.py, with the fingerprint, last: a package left incomplete is regenerated next time
         for (var e : files.entrySet()) {
             if (!e.getKey().equals(init)) {
@@ -144,9 +203,9 @@ final class MdbPackage {
             }
         }
         Buckets.write(b, init, CONTENT_TYPE, files.get(init));
-        executions.procedures.get(instance).invalidate();
         log.info("fops: the {} package of {} regenerated from its MDB ({} files, fingerprint {} -> {})", pkg,
                 instance, files.size(), oldFingerprint == null ? "none" : oldFingerprint, fingerprint);
+        return true;
     }
 
     static String fingerprint(byte[] init) {
