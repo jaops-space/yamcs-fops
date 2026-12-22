@@ -58,7 +58,7 @@ In a Maven Yamcs project (`yamcs-maven-plugin`), add to the `pom.xml`:
 <dependency>
   <groupId>com.jaops.yamcs</groupId>
   <artifactId>yamcs-fops</artifactId>
-  <version>0.2.2</version>
+  <version>0.2.3</version>
 </dependency>
 ```
 
@@ -66,7 +66,7 @@ In a Yamcs installed from its package or tarball, download the jar from
 Maven Central into `lib/ext/` instead. It has no other dependencies:
 
 ```bash
-curl -fLo lib/ext/yamcs-fops-0.2.2.jar https://repo1.maven.org/maven2/com/jaops/yamcs/yamcs-fops/0.2.2/yamcs-fops-0.2.2.jar
+curl -fLo lib/ext/yamcs-fops-0.2.3.jar https://repo1.maven.org/maven2/com/jaops/yamcs/yamcs-fops/0.2.3/yamcs-fops-0.2.3.jar
 ```
 
 ### 3. Configure it

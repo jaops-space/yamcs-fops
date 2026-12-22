@@ -36,7 +36,7 @@
     <dependency>
       <groupId>com.jaops.yamcs</groupId>
       <artifactId>yamcs-fops</artifactId>
-      <version>0.2.3-SNAPSHOT</version>
+      <version>0.2.3</version>
     </dependency>
   </dependencies>
 
