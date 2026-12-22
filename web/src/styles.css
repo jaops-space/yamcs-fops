@@ -212,8 +212,8 @@ fops-code { position: relative; display: block; }
   .fops-code td.t { white-space: pre-wrap; }
 }
 
-/* parameters in the code: live value on hover */
-.fops-code .fops-param { text-decoration: underline dotted; text-underline-offset: 3px; cursor: help; }
+/* parameters in the code: live value on hover, their Yamcs-web page on click */
+.fops-code .fops-param { text-decoration: underline dotted; text-underline-offset: 3px; cursor: pointer; }
 .fops-ptip { position: absolute; z-index: 11; max-width: 420px; background: var(--y-background-color); border: 1px solid var(--fops-line); border-radius: 4px; box-shadow: 0 4px 16px rgba(0, 0, 0, 0.2); padding: 6px 10px; font-size: 12px; pointer-events: none; }
 .fops-ptip > div + div { margin-top: 2px; }
 .fops-ptip-v { font-family: var(--fops-mono); font-size: 14px; font-weight: 600; }

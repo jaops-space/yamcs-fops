@@ -6,7 +6,7 @@ import { SaveTimelineItemRequest, WebappSdkModule } from '@yamcs/webapp-sdk';
 import { UtcPipe } from './time.pipe';
 import { firstValueFrom } from 'rxjs';
 import { FopsContext } from './context';
-import { Item, STATUS_CLASS } from './items';
+import { Item, STATUS_CLASS, superseded } from './items';
 import { ArgSpec, Inspect, StartRequest } from './model';
 import { Prefs, PrefsService } from './prefs';
 
@@ -354,7 +354,7 @@ export interface ItemInfoData {
                 <td class="mono">{{ i.value }}</td>
                 <td [class]="cls[i.status]">{{ i.status }}</td>
                 <td class="mono">{{ i.time ? (i.time | utc) : '' }}</td>
-                <td>{{ i.comment || '' }}</td>
+                <td>{{ i.comment || '' }}@if (replaced().get(i); as a) {<span class="fops-mute">{{ i.comment ? ' · ' : '' }}replaced: {{ a }}</span>}</td>
               </tr>
             } @empty {
               <tr><td colspan="6" class="fops-mute">No items.</td></tr>
@@ -376,6 +376,13 @@ export class ItemInfoDialog {
     return this.data.items.filter((i) => i.ex === ex);
   });
   readonly raw = computed(() => this.data.items.map((i) => JSON.stringify(i.ev)).join('\n'));
+  /** The attempts a retry replaced (RESEND, RECHECK...), in each execution of the line. */
+  readonly replaced = computed(() => {
+    const out = new Map<Item, string>();
+    for (const ex of new Set(this.data.items.map((i) => i.ex)))
+      for (const [i, a] of superseded(this.data.items.filter((x) => x.ex === ex))) out.set(i, a);
+    return out;
+  });
 }
 
 // ---------------------------------------------------------------- value detail

@@ -16,6 +16,8 @@ export interface Item {
   comment?: string;
   /** Describes the situation, not an outcome: left out of the line's status. */
   context?: boolean;
+  /** A prompt's answer, once answered. */
+  answer?: string;
   ev: Ev;
 }
 
@@ -154,6 +156,7 @@ export function mergeItems(items: Item[], ev: Ev, ex: number): void {
     const it = items.find((i) => i.key === `prompt:${ev.id}`);
     if (it) {
       it.status = ev.type === 'prompt_answered' ? 'SUCCESS' : 'CANCELLED';
+      if (ev.type === 'prompt_answered') it.answer = String(ev.answer);
       it.comment = ev.type === 'prompt_answered' ? `answer: ${ev.answer}` : ev.reason;
       it.time = ev.time;
     }
@@ -176,13 +179,55 @@ export function mergeItems(items: Item[], ev: Ev, ex: number): void {
   }
 }
 
-/** SPELL's compound status: one status, or "IN PROGRESS (5/7)". */
-export function summarize(items: Item[]): { status: ItemStatus; text: string } | null {
-  items = items.filter((i) => !i.context);
-  if (!items.length) return null;
-  if (items.length === 1) return { status: items[0].status, text: items[0].status };
-  const done = items.filter((i) => i.status !== 'IN PROGRESS' && i.status !== 'WAITING').length;
-  const failed = items.some((i) => i.status === 'FAILED');
-  const status: ItemStatus = failed ? 'FAILED' : done < items.length ? 'IN PROGRESS' : items.some((i) => i.status !== 'SUCCESS') ? 'WARNING' : 'SUCCESS';
-  return { status, text: `${status} (${done}/${items.length})` };
+/** The answers to a failure prompt that try the failed operation again (send, verify, set, call). */
+const RETRY = new Set(['RESEND', 'RECHECK', 'RETRY', 'RESTART']);
+const BAD = new Set<ItemStatus>(['FAILED', 'TIMEOUT', 'CANCELLED']);
+
+/**
+ * The items of one execution of a line (in order) that a later attempt
+ * replaces, with the answer that did: the failed items before a prompt
+ * answered RESEND / RECHECK / RETRY / RESTART (since the previous prompt),
+ * and for RESEND / RESTART the command / call it sends again, even if it
+ * completed (its effect was not seen).
+ */
+export function superseded(items: Item[]): Map<Item, string> {
+  const out = new Map<Item, string>();
+  let start = 0;
+  items.forEach((it, p) => {
+    if (!it.key.startsWith('prompt:')) return;
+    if (it.answer && RETRY.has(it.answer)) {
+      const span = items.slice(start, p);
+      for (const i of span) if (BAD.has(i.status)) out.set(i, it.answer);
+      const kind = it.answer === 'RESEND' ? 'cmd:' : it.answer === 'RESTART' ? 'call:' : null;
+      const again = kind && span.filter((i) => i.key.startsWith(kind)).pop();
+      if (again) out.set(again, it.answer);
+    }
+    start = p + 1;
+  });
+  return out;
+}
+
+/**
+ * SPELL's compound status of one execution of a line: one status, or
+ * "IN PROGRESS (5/7)". The last attempt of a retried operation decides: the
+ * ones it replaced, and the operator's answers to failure prompts, are not
+ * items of work (they stay in the item details).
+ */
+export function summarize(items: Item[]): { status: ItemStatus; text: string; title: string } | null {
+  const gone = superseded(items);
+  const retries = items.filter((i) => i.answer && RETRY.has(i.answer)).length;
+  let work = items.filter((i) => !i.context && !gone.has(i));
+  if (work.some((i) => !i.key.startsWith('prompt:'))) work = work.filter((i) => !(i.key.startsWith('prompt:') && i.answer !== undefined));
+  if (!work.length) return null;
+  const retried = retries === 0 ? '' : retries === 1 ? '1 retry' : `${retries} retries`;
+  const after = retries ? `After ${retried}: the replaced attempts are in the item details (double-click the line).` : '';
+  if (work.length === 1) {
+    const status = work[0].status;
+    return { status, text: retried ? `${status} (${retried})` : status, title: after };
+  }
+  const done = work.filter((i) => i.status !== 'IN PROGRESS' && i.status !== 'WAITING').length;
+  const failed = work.some((i) => i.status === 'FAILED');
+  const status: ItemStatus = failed ? 'FAILED' : done < work.length ? 'IN PROGRESS' : work.some((i) => i.status !== 'SUCCESS') ? 'WARNING' : 'SUCCESS';
+  const title = `${done} of ${work.length} items on this line are done.` + (after ? ' ' + after : '');
+  return { status, text: `${status} (${done}/${work.length}${retried ? ', ' + retried : ''})`, title };
 }

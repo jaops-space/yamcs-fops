@@ -74,6 +74,11 @@ export class FopsContext {
     this.svc.router.navigateByUrl(`/${path}?c=${encodeURIComponent(this.yamcs.context ?? this.instance)}`);
   }
 
+  /** Absolute URL of a page of Yamcs-web for the same instance (path without leading slash), for another tab. */
+  yamcsAbsolute(path: string): string {
+    return new URL(`${path}?c=${encodeURIComponent(this.yamcs.context ?? this.instance)}`, document.baseURI).toString();
+  }
+
   /** Absolute URL, for opening a view in another window (SPELL: detached views). */
   absolute(sub: string): string {
     return new URL(this.url(sub).replace(/^\//, ''), document.baseURI).toString();

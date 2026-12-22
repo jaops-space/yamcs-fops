@@ -12,6 +12,7 @@ import {
   viewChild,
 } from '@angular/core';
 import { ParameterValue, utils, WebappSdkModule } from '@yamcs/webapp-sdk';
+import { FopsContext } from './context';
 import { ExecutionStore } from './execution';
 import { highlightLines, nameAtEnd } from './highlight';
 import { Item, STATUS_CLASS, summarize } from './items';
@@ -45,6 +46,8 @@ interface Row {
   data: string;
   status: string;
   statusCls: string;
+  /** What the status counts, and the retries behind it. */
+  statusTitle: string;
   /** `fops check` findings of the line: 'bad' (errors), 'warn' (warnings only) or ''. */
   check: string;
   checkText: string;
@@ -71,7 +74,7 @@ interface Row {
       <span class="fops-grow"></span>
     </div>
     <div class="fops-code" #scroller [style.font-size.px]="prefs.prefs().codeFontSize" (contextmenu)="$event.preventDefault()"
-      (mouseover)="hoverParam($event)" (mouseleave)="hover.set(null)" (scroll)="hover.set(null)">
+      (mouseover)="hoverParam($event)" (mouseleave)="hover.set(null)" (scroll)="hover.set(null)" (click)="openParam($event)">
       <table>
         <colgroup>
           <col class="c-g" /><col class="c-n" /><col class="c-h" /><col />
@@ -95,7 +98,7 @@ interface Row {
               <td class="t" [class]="r.check" [title]="r.checkText" [innerHTML]="r.html"></td>
               @if (store()) {
                 <td class="d" [title]="r.data">{{ r.data }}</td>
-                <td class="s" [class]="r.statusCls">{{ r.status }}</td>
+                <td class="s" [class]="r.statusCls" [title]="r.statusTitle">{{ r.status }}</td>
               }
             </tr>
           }
@@ -119,6 +122,7 @@ interface Row {
         @if (p.ref.description) {
           <div class="fops-mute">{{ p.ref.description }}</div>
         }
+        <div class="fops-mute">Click to open in a new tab</div>
       </div>
     }
     @if (menu(); as m) {
@@ -140,6 +144,7 @@ interface Row {
 export class CodeView {
   readonly prefs = inject(PrefsService);
   private host = inject(ElementRef<HTMLElement>);
+  private ctx = inject(FopsContext);
 
   readonly source = input.required<string>();
   /** Absent for a procedure that is not running (procedure properties). */
@@ -231,6 +236,7 @@ export class CodeView {
         data,
         status,
         statusCls: sum ? STATUS_CLASS[sum.status] : '',
+        statusTitle: sum?.title ?? '',
         check: !check.has(n) ? '' : check.get(n)!.every((m) => m.startsWith('warning:')) ? 'warn' : 'bad',
         checkText: (check.get(n) ?? []).join('\n'),
       };
@@ -278,6 +284,26 @@ export class CodeView {
     if (n) this.hit.set((this.hit() + d + n) % n);
   }
 
+  /** The name in the source of a marked parameter: the text of the line up to the end of its token
+   * (the sanitizer drops data-* attributes). */
+  private paramKey(el: Element): string | undefined {
+    const cell = el.closest('td');
+    if (!cell) return undefined;
+    const upTo = document.createRange();
+    upTo.setStart(cell, 0);
+    upTo.setEndAfter(el);
+    return nameAtEnd(upTo.toString());
+  }
+
+  /** A click on a parameter opens its page of Yamcs-web in a new tab. */
+  openParam(ev: MouseEvent) {
+    const el = (ev.target as Element).closest?.('.fops-param');
+    const key = el && this.paramKey(el);
+    const ref = key && this.params()?.[key];
+    if (!ref) return;
+    window.open(this.ctx.yamcsAbsolute('telemetry/parameters' + ref.name), '_blank');
+  }
+
   hoverParam(ev: MouseEvent) {
     const el = (ev.target as Element).closest?.('.fops-param');
     if (!el) {
@@ -285,13 +311,7 @@ export class CodeView {
       return;
     }
     if (this.hover()?.el === el) return;
-    // the name is the text of the line up to the end of this token (the sanitizer drops data-* attributes)
-    const cell = el.closest('td');
-    if (!cell) return;
-    const upTo = document.createRange();
-    upTo.setStart(cell, 0);
-    upTo.setEndAfter(el);
-    const key = nameAtEnd(upTo.toString());
+    const key = this.paramKey(el);
     if (!key) return;
     const box = this.host.nativeElement.getBoundingClientRect();
     const r = el.getBoundingClientRect();
