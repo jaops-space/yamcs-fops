@@ -73,7 +73,9 @@ export function itemsOf(ev: Ev, ex: number): Item[] {
   const seq = ev.eseq ?? Math.random();
   switch (ev.type) {
     case 'command': {
-      const status = CMD_STATUS[ev.stage] ?? (ev.stage?.startsWith('ack') && /NOK|fail/i.test(ev.detail ?? '') ? 'FAILED' : 'IN PROGRESS');
+      // an acknowledgement ("Verifier_Complete=TIMEOUT") that failed or timed out ends the command
+      const ack = ev.stage?.startsWith('ack') ? (ev.detail ?? '') : '';
+      const status = CMD_STATUS[ev.stage] ?? (/NOK|fail/i.test(ack) ? 'FAILED' : /=TIMEOUT\b/.test(ack) ? 'TIMEOUT' : 'IN PROGRESS');
       return [{ ...base, key: `cmd:${ev.seq}`, name: ev.name, value: ev.stage, status, comment: ev.detail ?? undefined }];
     }
     case 'telemetry':
