@@ -183,7 +183,8 @@ export class StartDialog {
    * before it renders (it does not ask for change detection), hence a guess made before the dialog opens. */
   readonly duration = new FormControl<string | null>(this.data.duration ? `${Math.max(1, Math.round(this.data.duration.seconds))}s` : null);
   readonly durationSource = signal(this.data.duration?.source ?? '');
-  readonly tags = new FormControl<string[]>([], { nonNullable: true });
+  /** Yamcs cannot filter timeline items by activity type: a tag lets a band show only procedures. */
+  readonly tags = new FormControl<string[]>(['procedure'], { nonNullable: true });
 
   constructor() {
     this.duration.valueChanges.subscribe(() => this.durationSource.set(''));

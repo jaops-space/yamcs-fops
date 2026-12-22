@@ -321,7 +321,8 @@ The language works like this (the full reference is [docs/language.md](docs/lang
   stays open.
 - **Scheduling** is Yamcs's: a `PROCEDURE` activity on the timeline (the
   UI's Schedule…) starts the procedure in the background at its time; fops
-  itself only starts now.
+  itself only starts now. Schedule… proposes the tag `procedure`: an item
+  band with that tag shows only procedures.
 - The other calls are `verify(...)`, `wait_until(cond, within=)`,
   `wait(s)` or `wait(until=time)`, `log(msg, level=)`, `finish(msg)` and
   `abort(msg)`. Procedures may import any Python library.

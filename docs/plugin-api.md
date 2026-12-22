@@ -226,8 +226,8 @@ Activities with the procedure and execution id as its detail.
   created once the worker runs, by the same user.
 - **Started by Yamcs** (`POST /api/activities/{instance}/activities:start`,
   or a timeline item, which is how fops schedules: the UI's Schedule…
-  creates one, which can be moved or cancelled on the timeline until it
-  starts): the arguments are
+  creates one, tagged `procedure` unless the user removes the tag, which can
+  be moved or cancelled on the timeline until it starts): the arguments are
   `{procedure, args?: {...}, options?: {byStep, confirmCommands}}`; the
   execution runs in the background (origin `api`), as the activity's user,
   who also needs `fops.Start`; for the timeline, whose activities are the
